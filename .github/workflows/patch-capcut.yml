@@ -1,0 +1,130 @@
+name: Patch CapCut Popup
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'CapCut Pro Fixed v2.apk-এর ডিরেক্ট ডাউনলোড লিংক (Hugging Face / GitHub Release)'
+        required: true
+        type: string
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Original APK & Smali Tools
+        run: |
+          mkdir -p work && cd work
+          curl -L --fail -o original.apk "${{ github.event.inputs.apk_url }}"
+          wget -q https://bitbucket.org/JesusFreke/smali/downloads/baksmali-2.5.2.jar -O baksmali.jar
+          wget -q https://bitbucket.org/JesusFreke/smali/downloads/smali-2.5.2.jar -O smali.jar
+
+      - name: Extract & Disassemble classes.dex
+        run: |
+          cd work
+          unzip -o original.apk classes.dex
+          java -Xmx4g -jar baksmali.jar d classes.dex -o smali1
+
+      - name: Patch Update Popup (com/vege/genai)
+        run: |
+          python3 - <<'EOF'
+          import glob, re, sys
+
+          target_dir = "work/smali1/com/vege/genai"
+          patched_async = False
+          patched_runnables = 0
+
+          for path in glob.glob(f"{target_dir}/*.smali"):
+              with open(path, "r", encoding="utf-8") as f:
+                  content = f.read()
+
+              new_content = content
+
+              # 1. Æ.smali (AsyncTask): ব্যাকগ্রাউন্ড রিকোয়েস্ট ও পপ-আপ এক্সিকিউশন বন্ধ করা
+              if "doInBackground([Ljava/lang/String;)Ljava/lang/String;" in new_content and "onPostExecute(Ljava/lang/String;)V" in new_content:
+                  new_content, c1 = re.subn(
+                      r"\.method protected varargs doInBackground\(\[Ljava/lang/String;\)Ljava/lang/String;.*?\.end method",
+                      ".method protected varargs doInBackground([Ljava/lang/String;)Ljava/lang/String;\n    .locals 1\n\n    const/4 v0, 0x0\n\n    return-object v0\n.end method",
+                      new_content,
+                      flags=re.DOTALL,
+                  )
+                  new_content, c2 = re.subn(
+                      r"\.method protected onPostExecute\(Ljava/lang/String;\)V.*?\.end method",
+                      ".method protected onPostExecute(Ljava/lang/String;)V\n    .locals 0\n\n    return-void\n.end method",
+                      new_content,
+                      flags=re.DOTALL,
+                  )
+                  if c1 > 0 and c2 > 0:
+                      patched_async = True
+                      print(f"[OK] Patched AsyncTask: {path}")
+
+              # 2. Á.smali ও Ã.smali: ডায়ালগ দেখানোর Runnable মেথড বন্ধ করা
+              if ("$100000001;" in new_content or "$100000005;" in new_content) and ".method public run()V" in new_content:
+                  new_content, c3 = re.subn(
+                      r"\.method public run\(\)V.*?\.end method",
+                      ".method public run()V\n    .locals 0\n\n    return-void\n.end method",
+                      new_content,
+                      flags=re.DOTALL,
+                  )
+                  if c3 > 0:
+                      patched_runnables += 1
+                      print(f"[OK] Patched Dialog Runnable: {path}")
+
+              if new_content != content:
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(new_content)
+
+          if not patched_async:
+              print("[ERROR] AsyncTask target not found!")
+              sys.exit(1)
+
+          print(f"Done! AsyncTask patched: {patched_async}, Runnables patched: {patched_runnables}")
+          EOF
+
+      - name: Recompile classes.dex, Repack, Zipalign & Sign
+        run: |
+          cd work
+          # অরিজিনাল classes.dex-এর ভার্সন অনুযায়ী সঠিক API লেভেল বের করা
+          DEX_VER=$(python3 -c 'print(open("classes.dex","rb").read(7)[4:7].decode())')
+          case "$DEX_VER" in
+            035) API=21 ;;
+            037) API=24 ;;
+            038) API=26 ;;
+            039) API=28 ;;
+            *)   API=30 ;;
+          esac
+          echo "Detected DEX version: $DEX_VER (API $API)"
+
+          rm -f classes.dex
+          java -Xmx4g -jar smali.jar a -a "$API" smali1 -o classes.dex
+
+          cp original.apk patched_unsigned.apk
+          # পুরোনো সিগনেচার ফাইল মুছে নতুন classes.dex রিপ্লেস করা
+          zip -d patched_unsigned.apk "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF" || true
+          zip -u patched_unsigned.apk classes.dex
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -p -f 4 patched_unsigned.apk patched_aligned.apk
+
+          keytool -genkey -v -keystore release.keystore -alias capcutkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass 123456 -keypass 123456 \
+            -dname "CN=Patch, OU=Dev, O=Local, L=BD, S=BD, C=BD"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-key-alias capcutkey \
+            --ks-pass pass:123456 \
+            --key-pass pass:123456 \
+            --out CapCut-NoPopup-Signed.apk \
+            patched_aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose CapCut-NoPopup-Signed.apk
+
+      - name: Upload Patched APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CapCut-NoPopup-Signed
+          path: work/CapCut-NoPopup-Signed.apk
+          retention-days: 7
